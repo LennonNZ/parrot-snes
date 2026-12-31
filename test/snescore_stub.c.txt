@@ -1,0 +1,196 @@
+// snescore_stub.c -- STUB core for frontend v0.1.0. This is NOT an
+// SNES emulator and contains no LakeSnes (or any other core) code:
+// it draws an animated test pattern into the 256x224 RGB565
+// framebuffer and emits a simple tone/music loop as 534 stereo
+// frames per run_frame(), so the whole frontend pipeline -- SD load,
+// header parse, quantise 224->192, sample-stream DAC audio, Coleco +
+// USB input -- is proven end to end before a real core is approved.
+// The frontend stamps "STUB" on screen; the pattern also moves a
+// sprite with the d-pad and recolours on fire buttons so input into
+// the core is visible, not just the overlay.
+#include "snescore.h"
+#include <string.h>
+
+#if defined(__arm__) || defined(__ARM_ARCH)
+#define HOT __attribute__((section(".time_critical.snesstub")))
+#else
+#define HOT
+#endif
+
+static snescore_cfg_t cfg;
+static const uint8_t *rom;
+static uint32_t rom_len;
+static snes_rom_info_t info;
+static uint16_t buttons[2];
+static uint32_t frame_no;
+static int sprite_x = 120, sprite_y = 150, sprite_vy;
+static bool sram_dirty;
+
+static uint16_t rgb(int r, int g, int b) { // 0..31,0..63,0..31
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+int snescore_init(const snescore_cfg_t *c) {
+  cfg = *c;
+  return 0;
+}
+int snescore_load_rom(const uint8_t *r, uint32_t len,
+                      const snes_rom_info_t *i) {
+  rom = r;
+  rom_len = len;
+  if (i) info = *i;
+  snescore_reset();
+  return (rom && rom_len >= 0x8000) ? 0 : -1;
+}
+void snescore_reset(void) {
+  frame_no = 0;
+  sprite_x = 120; sprite_y = 150; sprite_vy = 0;
+  buttons[0] = buttons[1] = 0;
+  sram_dirty = false;
+}
+void snescore_set_button(int player, int button, bool pressed) {
+  if (player < 0 || player > 1 || button < 0 || button >= SNES_BTN_COUNT)
+    return;
+  if (pressed) buttons[player] |= (uint16_t)SNES_BTN_MASK(button);
+  else buttons[player] &= (uint16_t)~SNES_BTN_MASK(button);
+}
+void snescore_set_buttons(int player, uint16_t mask) {
+  if (player >= 0 && player <= 1) buttons[player] = mask;
+}
+uint16_t snescore_buttons(int player) {
+  return (player >= 0 && player <= 1) ? buttons[player] : 0;
+}
+bool snescore_sram_dirty(void) { return sram_dirty; }
+void snescore_sram_clean(void) { sram_dirty = false; }
+const char *snescore_name(void) { return "STUB (no SNES core yet)"; }
+bool snescore_is_stub(void) { return true; }
+uint32_t snescore_frame_count(void) { return frame_no; }
+
+// A little melody (Hz, 0 = rest), 8 frames per note, triangle-ish.
+static const uint16_t melody[] = {
+    262, 330, 392, 523, 392, 330, 262, 330, 294, 370, 440, 587,
+    440, 370, 294, 370, 262, 330, 392, 523, 659, 523, 392, 330,
+    349, 440, 523, 440, 392, 330, 294, 262, 0,   0,   262, 0};
+#define MELODY_LEN (sizeof melody / sizeof melody[0])
+static uint32_t phase1, phase2;
+
+static void stub_audio(void) {
+  static int16_t buf[SNESCORE_AUDIO_FRAMES * 2];
+  int note = (int)((frame_no / 8) % MELODY_LEN);
+  int freq = melody[note];
+  int bass = freq ? freq / 2 : 0;
+  // Fire buttons bend the pitch so input is audible too.
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_B)) freq = freq * 3 / 2;
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_A)) freq = freq * 2;
+  for (int i = 0; i < SNESCORE_AUDIO_FRAMES; i++) {
+    int32_t v = 0;
+    if (freq) {
+      phase1 += (uint32_t)freq * 65536u / SNESCORE_AUDIO_RATE;
+      // Triangle from phase: -1..1 in Q15.
+      int32_t t = (int32_t)(phase1 & 0xFFFF);
+      int32_t tri = t < 32768 ? t * 2 - 32768 : 98304 - t * 2;
+      v += tri / 2; // melody at ~0.5 FS
+    }
+    if (bass) {
+      phase2 += (uint32_t)bass * 65536u / SNESCORE_AUDIO_RATE;
+      int32_t t = (int32_t)(phase2 & 0xFFFF);
+      int32_t tri = t < 32768 ? t * 2 - 32768 : 98304 - t * 2;
+      v += tri / 4; // bass under it
+    }
+    // Gentle per-note envelope: fade the last frame of each note.
+    if (frame_no % 8 == 7) v = v * (SNESCORE_AUDIO_FRAMES - i) /
+                              SNESCORE_AUDIO_FRAMES;
+    if (v > 30000) v = 30000;
+    if (v < -30000) v = -30000;
+    buf[i * 2] = (int16_t)v;
+    buf[i * 2 + 1] = (int16_t)v;
+  }
+  if (cfg.audio) cfg.audio(cfg.ctx, buf, SNESCORE_AUDIO_FRAMES);
+}
+
+HOT void snescore_run_frame(void) {
+  uint16_t *fb = cfg.framebuffer;
+  frame_no++;
+  // Sprite physics from player 1 buttons (input proof).
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_LEFT)) sprite_x -= 2;
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_RIGHT)) sprite_x += 2;
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_UP)) sprite_y -= 2;
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_DOWN)) sprite_y += 2;
+  if ((buttons[0] & SNES_BTN_MASK(SNES_BTN_B)) && sprite_vy == 0)
+    sprite_vy = -7; // jump
+  if (sprite_vy || sprite_y < 176) {
+    sprite_y += sprite_vy;
+    sprite_vy++;
+    if (sprite_y >= 176) { sprite_y = 176; sprite_vy = 0; }
+  }
+  if (sprite_x < 4) sprite_x = 4;
+  if (sprite_x > 236) sprite_x = 236;
+  if (sprite_y < 24) sprite_y = 24;
+  if (sprite_y > 196) sprite_y = 196;
+  // START writes a marker into SRAM once (battery path proof).
+  if ((buttons[0] & SNES_BTN_MASK(SNES_BTN_START)) && cfg.sram &&
+      info.sram_bytes >= 4 && !sram_dirty) {
+    memcpy(cfg.sram, "STUB", 4);
+    sram_dirty = true;
+  }
+
+  for (int y = 0; y < SNESCORE_HEIGHT; y++) {
+    uint16_t *row = fb + y * SNESCORE_WIDTH;
+    for (int x = 0; x < SNESCORE_WIDTH; x++) {
+      uint16_t c;
+      if (y < 16) {
+        // Health-bar-like strip at the very top (must survive scale):
+        // green bar shrinking/growing, red remainder, white ticks.
+        int bar = 40 + (int)((frame_no / 8) % 176);
+        if (y >= 4 && y < 12 && x >= 16 && x < 240)
+          c = (x - 16 < bar) ? rgb(4, 56, 6) : rgb(28, 6, 6);
+        else
+          c = rgb(2, 4, 10);
+        if (y == 3 || y == 12) c = rgb(31, 63, 31);
+      } else if (y < 150) {
+        // Sky gradient + scrolling stripes + bouncing ball.
+        int g = 8 + y * 40 / 150;
+        c = rgb(3, g, 24 - y * 14 / 150);
+        if ((x & 63) < 2) c = rgb(6, 20, 28); // static pillars
+        int bx = 128 + (int)((frame_no * 2) % 160) - 80;
+        int by = 70 + (int)((frame_no * 3) % 60) - 30;
+        int dx = x - bx, dy = y - by;
+        if (dx * dx + dy * dy < 144) c = rgb(31, 48, 4); // ball
+        if (dx * dx + dy * dy < 36) c = rgb(31, 63, 31);
+      } else if (y < 192) {
+        // Checker floor scrolling toward viewer.
+        int chk = ((x >> 4) + (y >> 3)) & 1; // static checker floor
+        c = chk ? rgb(10, 28, 12) : rgb(4, 14, 6);
+      } else {
+        // Bottom strip: colour bars (quantiser torture, labelled by
+        // position) -- red green blue yellow magenta cyan white gray.
+        static const uint16_t bars[8] = {0xF800, 0x07E0, 0x001F, 0xFFE0,
+                                         0xF81F, 0x07FF, 0xFFFF, 0x8410};
+        c = bars[x >> 5];
+        if (y < 196) c = rgb(0, 0, 0);
+      }
+      row[x] = c;
+    }
+  }
+  // Sprite: 16x16 block, colour by held fire buttons.
+  uint16_t sc = rgb(31, 20, 4);
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_A)) sc = rgb(4, 24, 31);
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_Y)) sc = rgb(28, 6, 28);
+  if (buttons[0] & SNES_BTN_MASK(SNES_BTN_X)) sc = rgb(31, 56, 6);
+  for (int y = 0; y < 16; y++)
+    for (int x = 0; x < 16; x++) {
+      int px = sprite_x + x, py = sprite_y + y;
+      if (px < 256 && py < 224)
+        fb[py * 256 + px] =
+            (x == 0 || y == 0 || x == 15 || y == 15) ? rgb(31, 63, 31) : sc;
+    }
+  // ROM title checksum dots along y=20: proves ROM pointer is read.
+  if (rom && rom_len > 0x7FE0) {
+    for (int i = 0; i < 21; i++) {
+      uint8_t ch = rom[(info.hirom ? 0xFFC0 : 0x7FC0) + i];
+      for (int b = 0; b < 8; b++)
+        if (ch & (0x80 >> b)) fb[20 * 256 + 8 + i * 8 + b] = rgb(31, 63, 31);
+    }
+  }
+  stub_audio();
+}

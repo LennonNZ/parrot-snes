@@ -1,0 +1,13 @@
+# ROMs, saves, builds, screenshots: never in git
+*.sfc
+*.smc
+*.zip
+*.sav
+*.CVP
+build/
+build-sim/
+screenshots/
+*.png
+*.mp4
+*.wav
+core-scout/
